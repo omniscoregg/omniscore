@@ -100,10 +100,10 @@ async function loadProfileContent(user) {
   if (!el) return;
 
   try {
-    const [profile, predictions, leaderboard, favTeams, favGames] = await Promise.all([
+    const [profile, predictions, globalBoard, favTeams, favGames] = await Promise.all([
       window.FirebaseService.getUserProfile(user.uid),
       window.FirebaseService.getUserPredictions ? window.FirebaseService.getUserPredictions(user.uid) : getUserPredictionsLocal(user.uid),
-      window.FirebaseService.getLeaderboard(100),
+      window.FirebaseService.getBoard('global'), // 1 lecture, rang exact même au-delà du top 100
       window.FirebaseService.getFavorites(user.uid),
       window.FirebaseService.getFavoriteGames(user.uid),
     ]);
@@ -133,7 +133,8 @@ async function loadProfileContent(user) {
       window._profileFavLogos[logoKey] = logo;
     }));
 
-    const rank      = leaderboard.findIndex(u => u.id === user.uid) + 1;
+    const standing  = window.FirebaseService.getBoardStanding(globalBoard, user.uid, profile);
+    const rank      = standing ? standing.rank : 0;
     const rankLabel = rank === 0 ? '—' : '#' + rank;
 
     const stats   = window.computePredictionStats(predictions);

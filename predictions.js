@@ -81,16 +81,6 @@ function watchPredictions(matchId, callback) {
     .onSnapshot(snap => callback(snap.docs.map(d => d.data())));
 }
 
-async function getLeaderboard(limitCount = 20) {
-  const cacheKey = 'lbGlobal:' + limitCount;
-  const cached   = _cacheGet(cacheKey);
-  if (cached) return cached;
-  const snap = await db.collection('users').orderBy('points', 'desc').limit(limitCount).get();
-  const result = snap.docs.map((d, i) => ({ rank: i + 1, id: d.id, ...d.data() }));
-  _cacheSet(cacheKey, result);
-  return result;
-}
-
 // Début de la saison en cours (reset les 1er janvier / mai / septembre,
 // même cadence que le reset des points de saison côté worker)
 function getCurrentSeasonStart() {
@@ -113,43 +103,91 @@ function _cacheGet(key) {
 function _cacheSet(key, data) { _cache[key] = { at: Date.now(), data }; }
 window._omniInvalidateCache = () => { Object.keys(_cache).forEach(k => delete _cache[k]); };
 
-async function getLeaderboardByGame(game, limitCount = 20) {
-  const cacheKey = 'lbGame:' + game + ':' + limitCount;
-  const cached   = _cacheGet(cacheKey);
+// ----------------------------------------------------------
+//  Classements : calculés par le Worker resolver (v5.4), 1 document par jeu
+//  (leaderboards/{saison}_{jeu}) et 1 global (leaderboards/{saison}_global).
+//  Chaque document : top 100, nombre de joueurs classés, et répartition des
+//  points hors top (dist) pour calculer la position de n'importe quel joueur.
+//  1 seule lecture par classement affiché.
+// ----------------------------------------------------------
+
+// Saison en UTC, comme le Worker (sinon, le 1er janvier entre minuit et 1 h,
+// heure de Paris, le site chercherait un classement pas encore créé)
+function lbSeasonKey() {
+  const m = new Date().getUTCMonth();
+  return new Date().getUTCFullYear() + '-S' + (m < 4 ? 1 : m < 8 ? 2 : 3);
+}
+
+function lbEscape(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+window.lbEscape = lbEscape;
+
+// board : 'global' ou une clé de jeu (lol, cs2…)
+async function getBoard(board) {
+  const seasonKey = lbSeasonKey();
+  const cacheKey  = 'lb:' + seasonKey + '_' + board;
+  const cached    = _cacheGet(cacheKey);
   if (cached) return cached;
 
-  const seasonStart = getCurrentSeasonStart();
-  // Filtre par jeu ET par saison directement côté Firestore
-  // (nécessite un index composite game + createdAt — Firestore en fournit
-  //  le lien de création automatiquement dans la console si besoin).
-  const snap = await db.collection('predictions')
-    .where('game', '==', game)
-    .where('createdAt', '>=', seasonStart.toISOString())
-    .get();
-
-  const byUser = {};
-  snap.docs.map(d => d.data()).forEach(p => {
-    if (!byUser[p.uid]) byUser[p.uid] = { uid: p.uid, id: p.uid, points: 0, predictions: 0 };
-    byUser[p.uid].points      += p.points;
-    byUser[p.uid].predictions += 1;
+  const snap = await db.collection('leaderboards').doc(seasonKey + '_' + board).get();
+  const d    = snap.exists ? snap.data() : {};
+  const top  = Array.isArray(d.top) ? d.top : [];
+  let rank = 0;
+  const rows = top.map((e, i) => {
+    if (i === 0 || e.p !== top[i - 1].p) rank = i + 1; // ex aequo : même position
+    return {
+      rank, id: e.u, uid: e.u,
+      username: e.name || '—', avatarHash: e.a || '', premium: !!e.pr,
+      streak: e.s || 0, points: e.p || 0, predictions: e.n || 0,
+    };
   });
-
-  const sorted = Object.values(byUser).sort((a, b) => b.points - a.points).slice(0, limitCount);
-
-  // Récupérer les usernames + statut premium depuis la collection users
-  await Promise.all(sorted.map(async u => {
-    try {
-      const userSnap = await db.collection('users').doc(u.uid).get();
-      const data = userSnap.exists ? userSnap.data() : {};
-      u.username   = data.username   || '—';
-      u.avatarHash = data.avatarHash || '';
-      u.premium    = !!data.premium;
-    } catch(e) { u.username = '—'; }
-  }));
-
-  const result = sorted.map((u, i) => ({ rank: i + 1, ...u }));
+  const result = { board, seasonKey, rows, players: d.players || 0, dist: d.dist || {} };
   _cacheSet(cacheKey, result);
   return result;
+}
+
+// Position pour un total de points : 1 + nombre de joueurs qui en ont strictement plus
+function boardPosition(b, points) {
+  let above = b.rows.filter(r => r.points > points).length;
+  for (const [k, v] of Object.entries(b.dist)) if (Number(k) > points) above += v;
+  return above + 1;
+}
+
+// Position d'un joueur, sans lecture en plus : son document users (profile)
+// contient ses points de saison (points) et ses cumuls par jeu (lbGames).
+// Renvoie null s'il n'est pas classé.
+function getBoardStanding(b, uid, profile) {
+  const row = b.rows.find(r => r.uid === uid);
+  if (row) return { rank: row.rank, points: row.points, inTop: true };
+  if (!profile) return null;
+  let points, counted;
+  if (b.board === 'global') {
+    points  = profile.points || 0;
+    counted = points > 0;
+  } else {
+    const g = profile.lbSeason === b.seasonKey && profile.lbGames ? profile.lbGames[b.board] : null;
+    points  = g?.p || 0;
+    counted = (g?.n || 0) > 0;
+  }
+  return counted ? { rank: boardPosition(b, points), points, inTop: false } : null;
+}
+
+// Ligne « Toi » sous un classement, si le joueur connecté n'est pas dans la liste affichée
+function renderMyStandingLine(b, shownRows) {
+  if (!currentUser) return '';
+  if (shownRows.some(r => r.uid === currentUser.uid)) return '';
+  const st = getBoardStanding(b, currentUser.uid, currentProfile);
+  if (!st) return '';
+  return `<div class="lb-me-line">Toi : <strong>#${st.rank}</strong> sur ${b.players} · ${st.points} pts</div>`;
+}
+
+async function getLeaderboard(limitCount = 100) {
+  return (await getBoard('global')).rows.slice(0, limitCount);
+}
+
+async function getLeaderboardByGame(game, limitCount = 100) {
+  return (await getBoard(game)).rows.slice(0, limitCount);
 }
 
 // ----------------------------------------------------------
@@ -228,7 +266,7 @@ window.FirebaseService = {
   register, login, logout,
   getUserProfile, hasPredicted,
   savePrediction, updatePrediction, getPredictionsForMatch, watchPredictions,
-  getLeaderboard, getLeaderboardByGame,
+  getLeaderboard, getLeaderboardByGame, getBoard, getBoardStanding, renderMyStandingLine,
   addFavorite, removeFavorite, getFavorites, isFavorite,
   addFavoriteGame, removeFavoriteGame, getFavoriteGames,
   getUserPredictions: async (uid) => {
@@ -758,7 +796,8 @@ async function loadLeaderboard(type, btn) {
       await window.renderSeasonLeaderboard(el, window.i18n ? window.i18n.currentLang() : 'fr');
       return;
     }
-    const data = type === 'global' ? await getLeaderboard() : await getLeaderboardByGame(type);
+    const board = await getBoard(type);
+    const data  = board.rows;
     if (data.length === 0) { el.innerHTML = '<div class="lb-empty">Aucune prédiction pour l\'instant.<br><span style="font-size:12px;color:var(--text3)">Sois le premier à prédire un match pour apparaître dans ce classement !</span></div>'; return; }
     // Générer les avatars Gravatar pour chaque joueur
     const avatarMap = {};
@@ -773,7 +812,7 @@ async function loadLeaderboard(type, btn) {
           const rankObj   = window.getRank ? window.getRank(u.points, u.rank) : { name: 'Bronze', color: '#cd7f32', icon: '🥉' };
           const rankBadge = window.renderRankBadge ? window.renderRankBadge(u.points, u.rank, 'small') : '';
           const frameClass = 'rank-frame-' + rankObj.name.toLowerCase().replace(/[îâêàùé]/g, c => ({'î':'i','â':'a','ê':'e','à':'a','ù':'u','é':'e'}[c]||c));
-          const initials  = (u.username || '?')[0].toUpperCase();
+          const initials  = lbEscape((u.username || '?')[0].toUpperCase());
           const avatarUrl = avatarMap[u.id];
           const avatarHtml = `<div class="lb-avatar-frame ${frameClass}${u.premium ? ' is-premium' : ''}" style="--rank-color:${rankObj.color}">
             <div class="lb-avatar-photo">
@@ -788,7 +827,7 @@ async function loadLeaderboard(type, btn) {
             <td class="lb-name">
               <div style="display:flex;align-items:center;gap:8px">
                 ${avatarHtml}
-                <span>${u.username || '—'}</span>
+                <span>${lbEscape(u.username || '—')}</span>
               </div>
             </td>
             <td>${rankBadge}</td>
@@ -797,7 +836,8 @@ async function loadLeaderboard(type, btn) {
           </tr>`;
         }).join('')}
         </tbody>
-      </table>`;
+      </table>
+      ${renderMyStandingLine(board, data)}`;
   } catch (err) { el.innerHTML = '<div class="lb-empty">Erreur de chargement.</div>'; }
 }
 

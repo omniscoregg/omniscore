@@ -174,21 +174,13 @@ return userSnap.data()?.points || 0;
 // ----------------------------------------------------------
 //  Firebase — classement saisonnier
 // ----------------------------------------------------------
+// Classement global de la saison, calculé par le Worker resolver :
+// 1 seule lecture (leaderboards/{saison}_global), au lieu de 100 + 20.
 async function getSeasonLeaderboard(limit) {
   limit = limit || 100;
   try {
-    const season = getCurrentSeason();
-    const snap   = await firebase.firestore()
-      .collectionGroup('seasons')
-      .where('seasonKey', '==', season.seasonKey)
-      .orderBy('points', 'desc')
-      .limit(limit)
-      .get();
-    return snap.docs.map(d => ({
-      uid:    d.ref.parent.parent.id,
-      points: d.data().points || 0,
-      ...d.data(),
-    }));
+    const board = await window.FirebaseService.getBoard('global');
+    return board.rows.slice(0, limit);
   } catch(e) {
     console.error('[Season] getSeasonLeaderboard:', e);
     return [];
@@ -344,40 +336,27 @@ async function renderSeasonLeaderboard(container, lang) {
   container.innerHTML = '<div class="lb-loading">Chargement...</div>';
 
   try {
-    const [board, season] = await Promise.all([
-      getSeasonLeaderboard(100),
-      Promise.resolve(getCurrentSeason()),
-    ]);
+    // Pseudo, avatar et Premium sont dans le document de classement : aucune lecture users
+    const fullBoard = await window.FirebaseService.getBoard('global');
+    const board     = fullBoard.rows;
 
     if (board.length === 0) {
       container.innerHTML = '<div class="lb-empty">Aucun joueur cette saison.</div>';
       return;
     }
 
-    // Récupérer les usernames
-    const uids     = board.map(u => u.uid);
-    const profiles = await Promise.all(
-      uids.slice(0, 20).map(uid =>
-        firebase.firestore().collection('users').doc(uid).get()
-          .then(d => ({ uid, ...d.data() }))
-          .catch(() => ({ uid, username: '—' }))
-      )
-    );
-    const profileMap = {};
-    profiles.forEach(p => { profileMap[p.uid] = p; });
-
-    const rows = board.map((u, i) => {
-      const profile  = profileMap[u.uid] || {};
-      const username = profile.username || '—';
-      const rank     = getSeasonRank(u.points, i + 1);
-      const rankStr  = '#' + (i + 1);
+    const esc = window.lbEscape;
+    const rows = board.map(u => {
+      const username = esc(u.username || '—');
+      const rank     = getSeasonRank(u.points, u.rank);
+      const rankStr  = '#' + u.rank;
       const isMe     = window.FirebaseService?.getCurrentUser()?.uid === u.uid;
 
       const frameClass = 'rank-frame-' + rank.name.toLowerCase().replace(/[îâêàùé]/g, c => ({'î':'i','â':'a','ê':'e','à':'a','ù':'u','é':'e'}[c]||c));
-      const isPremium  = !!profile.premium;
-      const initials   = (username || '?')[0].toUpperCase();
-      const gravatarUrl = profile.avatarHash
-        ? 'https://www.gravatar.com/avatar/' + profile.avatarHash + '?s=36&d=404'
+      const isPremium  = !!u.premium;
+      const initials   = esc((u.username || '?')[0].toUpperCase());
+      const gravatarUrl = u.avatarHash
+        ? 'https://www.gravatar.com/avatar/' + u.avatarHash + '?s=36&d=404'
         : null;
       const avatarHtml = '<div class="lb-avatar-frame ' + frameClass + (isPremium ? ' is-premium' : '') + '" style="--rank-color:' + rank.color + '">'
         + '<div class="lb-avatar-photo">'
@@ -390,14 +369,15 @@ async function renderSeasonLeaderboard(container, lang) {
         + '<td class="lb-rank">' + rankStr + '</td>'
         + '<td class="lb-name"><div style="display:flex;align-items:center;gap:8px">' + avatarHtml + '<span>' + username + (isMe ? ' <span style="color:var(--text3);font-size:10px">(vous)</span>' : '') + '</span></div></td>'
         + '<td class="lb-pts">' + u.points + '</td>'
-        + '<td>' + renderSeasonRankBadge(u.points, i + 1, 'small') + '</td>'
+        + '<td>' + renderSeasonRankBadge(u.points, u.rank, 'small') + '</td>'
         + '</tr>';
     }).join('');
 
     container.innerHTML = '<table class="lb-table">'
       + '<thead><tr><th>#</th><th>Joueur</th><th>Pts Saison</th><th>Rang</th></tr></thead>'
       + '<tbody>' + rows + '</tbody>'
-      + '</table>';
+      + '</table>'
+      + window.FirebaseService.renderMyStandingLine(fullBoard, board);
 
   } catch(e) {
     console.error('[Season] renderSeasonLeaderboard:', e);

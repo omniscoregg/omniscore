@@ -178,13 +178,10 @@ async function renderHomeLeaderboard() {
   if (!el) return;
 
   try {
-    const db = firebase.firestore();
-    const snap = await db.collection('users')
-      .orderBy('points', 'desc')
-      .limit(5)
-      .get();
+    // Top 5 du classement global de la saison, calculé par le Worker : 1 lecture
+    const top5 = (await window.FirebaseService.getBoard('global')).rows.slice(0, 5);
 
-    if (snap.empty) {
+    if (top5.length === 0) {
       el.innerHTML = '<div class="home-empty">Aucun joueur classé pour l\'instant.</div>';
       return;
     }
@@ -192,9 +189,8 @@ async function renderHomeLeaderboard() {
     const medals = ['🥇', '🥈', '🥉', '4️⃣', '5️⃣'];
     const rows = [];
     let rank = 1;
-    snap.forEach(doc => {
-      const d = doc.data();
-      const name     = d.username || 'Joueur';
+    top5.forEach(d => {
+      const name     = window.lbEscape(d.username || 'Joueur');
       const pts      = d.points || 0;
       const streak   = d.streak || 0;
       const rankInfo = _getHomeRank(pts);
