@@ -1,0 +1,18 @@
+Omniscore - logo Minimal et icone A (degrade plein)
+
+site/   a mettre dans le depot (par exemple dans un dossier assets/brand/)
+  logo.png, logo-440.png .... logo de la barre de navigation (fond transparent)
+  favicon.ico, favicon-32/48 . icone de l'onglet du navigateur
+  apple-touch-icon-180.png ... raccourci ecran d'accueil sur iPhone (Safari)
+  og-image.png ............... image de partage (reseaux, messageries), 1200 x 630
+
+pwa/    pour le manifest.json de la future app installable
+  icon-192.png, icon-512.png . purpose "any"
+  icon-maskable-512.png ...... purpose "maskable"
+
+stores/ a garder HORS du depot, pour plus tard
+  app-store-ios-1024.png ..... App Store, sans transparence, coins carres (Apple arrondit)
+  google-play-512.png ........ fiche Google Play
+  android-adaptive-*.png ..... icone adaptative Android (premier plan + fond)
+
+svg/    sources vectorielles de tout le reste

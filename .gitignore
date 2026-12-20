@@ -1,2 +1,5 @@
 .env
 CLAUDE.md
+
+# Icônes des stores : à garder hors du dépôt (Cloudflare Pages publie tout)
+assets/brand/stores/

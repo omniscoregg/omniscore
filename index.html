@@ -11,9 +11,10 @@
   <meta property="og:url"         content="https://omniscore.pages.dev">
   <meta property="og:title"       content="OmniscoreGG — Résultats, Prédictions & Classement Esport">
   <meta property="og:description" content="Suivez vos matchs en direct, prédisez les résultats et grimpez dans le classement sur 10 jeux esport professionnels.">
-  <meta property="og:image"       content="https://omniscore.pages.dev/og-image.png">
+  <meta property="og:image"       content="https://omniscore.pages.dev/assets/brand/site/og-image.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
+  <meta property="og:image:alt"   content="omniscore.">
   <meta property="og:site_name"   content="OmniscoreGG">
   <meta property="og:locale"      content="fr_FR">
 
@@ -21,10 +22,19 @@
   <meta name="twitter:card"        content="summary_large_image">
   <meta name="twitter:title"       content="OmniscoreGG — Résultats, Prédictions & Classement Esport">
   <meta name="twitter:description" content="Suivez vos matchs en direct, prédisez les résultats et grimpez dans le classement sur 10 jeux esport.">
-  <meta name="twitter:image"       content="https://omniscore.pages.dev/og-image.png">
+  <meta name="twitter:image"       content="https://omniscore.pages.dev/assets/brand/site/og-image.png">
 
-  <!-- ── Favicon ── -->
-  <link rel="icon" type="image/png" href="omniscore_logo-png.png">
+  <!-- ── Favicon & PWA ── -->
+  <link rel="icon" href="assets/brand/site/favicon.ico" sizes="any">
+  <link rel="icon" type="image/png" sizes="32x32" href="assets/brand/site/favicon-32.png">
+  <link rel="icon" type="image/png" sizes="48x48" href="assets/brand/site/favicon-48.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="assets/brand/site/apple-touch-icon-180.png">
+  <link rel="manifest" href="manifest.json">
+  <meta name="theme-color" content="#a78bfa">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Omniscore">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
 
   <!-- ── reCAPTCHA v3 (App Check) ── -->
   <script src="https://www.google.com/recaptcha/api.js?render=6Le4IAktAAAAAdw5qymbxT-eDAH1BhJ8mW2KsdTa"></script>
@@ -34,13 +44,14 @@
   <!-- ── Navbar ── -->
   <nav class="navbar">
     <div class="navbar-logo" style="cursor:pointer">
-      <img src="omniscore_logo-png.png" alt="Omniscore" class="navbar-logo-img" style="pointer-events:none">
+      <img src="assets/brand/site/logo.png" srcset="assets/brand/site/logo-440.png 440w, assets/brand/site/logo.png 880w" sizes="160px" width="880" height="178" alt="omniscore." class="navbar-logo-img" style="pointer-events:none">
     </div>
     <button class="mobile-games-btn" onclick="toggleGameDrawer()" id="hamburger-btn">☰ Jeux</button>
     <div class="team-search-wrap navbar-team-search" style="display:none">
       <input type="text" id="team-search-input" class="team-search-input" placeholder="Rechercher..." oninput="handleTeamSearch(this.value)" autocomplete="off">
     </div>
     <button id="fav-nav-btn" class="fav-nav-btn" onclick="showFavoritesPage()" title="Mes favoris" style="display:none">⭐ Favoris</button>
+    <button id="pwa-install-btn" class="pwa-install-btn" type="button" hidden title="Installer l'app Omniscore"><span class="pwa-install-icon">📲</span><span class="pwa-install-label">Installer l'app</span></button>
     <div id="auth-bar" class="auth-bar"></div>
     <div id="lang-switcher" class="lang-switcher"></div>
   </nav>
@@ -84,6 +95,7 @@
   <script src="tournaments.js"></script>
   <script src="share.js"></script>
   <script src="app.js"></script>
+  <script src="pwa.js"></script>
 
   <!-- Drawer jeux mobile -->
   <div class="drawer-overlay" id="drawer-overlay" onclick="closeGameDrawer()"></div>

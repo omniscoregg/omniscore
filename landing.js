@@ -14,7 +14,7 @@ function showLandingPage() {
 
       <!-- Hero -->
       <div class="landing-hero">
-        <div class="landing-logo">⚡ OMNISCORE</div>
+        <h1 class="landing-logo"><img src="assets/brand/site/logo.png" width="880" height="178" alt="omniscore." class="landing-logo-img"></h1>
         <div class="landing-tagline">Le site de référence des résultats esport</div>
         <div class="landing-sub">Suivez vos matchs, prédisez les résultats et grimpez dans le classement !</div>
         <div class="landing-cta-btns">
