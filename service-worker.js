@@ -13,7 +13,7 @@
 //  Pour forcer le nettoyage des caches, augmenter CACHE_VERSION.
 // ============================================================
 
-const CACHE_VERSION = 'omniscore-v1';
+const CACHE_VERSION = 'omniscore-v2';
 
 const PRECACHE = [
   '/',
