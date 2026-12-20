@@ -797,30 +797,53 @@ function showPremiumModal() {
   modal.addEventListener('click', e => { if (e.target === modal) modal.remove(); });
 }
 
+// Appelle le Worker billing avec le jeton Firebase du joueur connecté.
+// Le Worker lit l'uid et l'e-mail dans ce jeton : on ne les envoie plus.
+async function callBillingWorker(path, body) {
+  const authUser = firebase.auth().currentUser;
+  if (!authUser) throw new Error('not-signed-in');
+  const token = await authUser.getIdToken();
+  const res = await fetch(BILLING_WORKER_URL + path, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + token,
+    },
+    body: JSON.stringify(body || {}),
+  });
+  let data = {};
+  try { data = await res.json(); } catch (e) { /* réponse vide */ }
+  return { status: res.status, data };
+}
+
 async function startCheckout(priceId) {
   const user = window.FirebaseService?.getCurrentUser();
   if (!user) { showAuthModal('login'); return; }
 
   const btn = event?.target;
+  const resetBtn = () => { if (btn) { btn.disabled = false; btn.textContent = "S'abonner"; } };
   if (btn) { btn.disabled = true; btn.textContent = 'Redirection...'; }
 
   try {
-    const res = await fetch(BILLING_WORKER_URL + '/create-checkout-session', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ uid: user.uid, priceId, email: user.email || '' }),
-    });
-    const data = await res.json();
+    const { status, data } = await callBillingWorker('/create-checkout-session', { priceId });
     if (data.url) {
       window.location.href = data.url;
-    } else {
-      alert(data.error || 'Erreur lors de la création du paiement. Réessaie plus tard.');
-      if (btn) { btn.disabled = false; btn.textContent = "S'abonner"; }
+      return;
     }
+    if (status === 409 && data.alreadySubscribed) {
+      alert('Tu es déjà Premium ! Tu peux gérer ton abonnement depuis ton profil.');
+      document.getElementById('premium-modal')?.remove();
+    } else if (status === 401) {
+      alert('Ta session a expiré. Reconnecte-toi puis réessaie.');
+    } else {
+      alert('Erreur lors de la création du paiement. Réessaie plus tard.');
+    }
+    resetBtn();
   } catch(e) {
     console.error('[Premium] startCheckout:', e);
-    alert('Erreur lors de la création du paiement. Réessaie plus tard.');
-    if (btn) { btn.disabled = false; btn.textContent = "S'abonner"; }
+    if (e.message === 'not-signed-in') showAuthModal('login');
+    else alert('Erreur lors de la création du paiement. Réessaie plus tard.');
+    resetBtn();
   }
 }
 
@@ -828,16 +851,15 @@ async function openBillingPortal() {
   const user = window.FirebaseService?.getCurrentUser();
   if (!user) return;
   try {
-    const res = await fetch(BILLING_WORKER_URL + '/create-portal-session', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ uid: user.uid }),
-    });
-    const data = await res.json();
+    const { status, data } = await callBillingWorker('/create-portal-session', {});
     if (data.url) {
       window.location.href = data.url;
+    } else if (status === 401) {
+      alert('Ta session a expiré. Reconnecte-toi puis réessaie.');
+    } else if (status === 404) {
+      alert('Aucun abonnement trouvé pour ce compte.');
     } else {
-      alert(data.error || "Impossible d'ouvrir le portail de gestion.");
+      alert("Impossible d'ouvrir le portail de gestion.");
     }
   } catch(e) {
     console.error('[Premium] openBillingPortal:', e);
