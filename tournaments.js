@@ -1,11 +1,38 @@
 // ============================================================
-//  tournaments.js — Prédictions de tournois
-//  +5 pts par demi-finaliste correct
-//  +15 pts pour le gagnant correct
+//  tournaments.js — Pick'em de tournois (format "finals")
+//  Proposé uniquement sur les phases "Playoffs" (bracket, 8 équipes ou plus),
+//  et seulement avant le début du tournoi.
+//  Le joueur choisit les 2 finalistes et le vainqueur :
+//    +5 pts par finaliste trouvé
+//    +15 pts pour le vainqueur (+20 si le tournoi compte 16 équipes ou plus)
+//  La résolution est faite par le Worker omniscore-resolver (v5.2).
 // ============================================================
 
-const TOURN_CACHE_URL  = 'https://omniscore-cache.omniscoregg.workers.dev';
-const TOURN_FREE_LIMIT = 3; // pick'ems de tournoi gratuits par saison (illimité en Premium)
+const TOURN_CACHE_URL    = 'https://omniscore-cache.omniscoregg.workers.dev';
+const TOURN_FREE_LIMIT   = 3;  // pick'ems de tournoi gratuits par saison (illimité en Premium)
+const TOURN_MIN_TEAMS    = 8;
+const TOURN_BIG_TEAMS    = 16;
+const TOURN_FINALIST_PTS = 5;
+const TOURN_WINNER_PTS   = 15;
+const TOURN_WINNER_PTS_BIG = 20;
+
+function tournEscape(str) {
+  return String(str ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+// Phase éligible au pick'em : "Playoffs", avec bracket, au moins 8 équipes
+function isPickemTournament(t) {
+  return /playoff/i.test(t?.name || '') && t?.has_bracket === true && (t?.teams || []).length >= TOURN_MIN_TEAMS;
+}
+
+// Le pick'em ferme au début du tournoi
+function isTournamentStarted(t) {
+  return !!t?.begin_at && new Date(t.begin_at) <= new Date();
+}
+
+function tournMaxPoints(teamCount) {
+  return 2 * TOURN_FINALIST_PTS + (teamCount >= TOURN_BIG_TEAMS ? TOURN_WINNER_PTS_BIG : TOURN_WINNER_PTS);
+}
 
 // ----------------------------------------------------------
 //  Récupérer les tournois en cours + à venir
@@ -21,7 +48,7 @@ async function fetchTournaments(gameKey) {
     ]);
 
     const all = [...(Array.isArray(running) ? running : []), ...(Array.isArray(upcoming) ? upcoming : [])];
-    return all.filter(t => t.teams && t.teams.length >= 4);
+    return all.filter(isPickemTournament);
   } catch(e) {
     console.error('[Tournaments] fetchTournaments:', e);
     return [];
@@ -29,22 +56,30 @@ async function fetchTournaments(gameKey) {
 }
 
 // ----------------------------------------------------------
-//  Sauvegarder une prédiction de tournoi
+//  Sauvegarder un pick'em (création uniquement, jamais modifié ensuite)
+//  createdAtServer : heure du serveur, imposée par les règles Firestore
+//  (le Worker annule un pick'em créé après le début du tournoi).
 // ----------------------------------------------------------
-async function saveTournamentPrediction(uid, tournamentId, game, tournamentName, semis, winner) {
+async function saveTournamentPrediction(uid, t, gameKey, finalists, winner) {
   await firebase.firestore()
     .collection('tournament_predictions')
-    .doc(`${uid}_${tournamentId}`)
+    .doc(`${uid}_${t.id}`)
     .set({
       uid,
-      tournamentId: String(tournamentId),
-      game,
-      tournamentName,
-      semis,   // array de 4 team names
-      winner,  // 1 team name
-      result:  null,
-      points:  0,
-      createdAt: new Date().toISOString(),
+      tournamentId:      String(t.id),
+      game:              gameKey,
+      tournamentName:    t.name || '',
+      format:            'finals',
+      finalistIds:       finalists.map(f => f.id),
+      finalistNames:     finalists.map(f => f.name),
+      winnerId:          winner.id,
+      winnerName:        winner.name,
+      tournamentBeginAt: t.begin_at || null,
+      teamCount:         t.teamCount || (t.teams || []).length,
+      result:            null,
+      points:            0,
+      createdAt:         new Date().toISOString(),
+      createdAtServer:   firebase.firestore.FieldValue.serverTimestamp(),
     });
 }
 
@@ -63,6 +98,8 @@ async function getTournamentPrediction(uid, tournamentId) {
 
 // ----------------------------------------------------------
 //  Compter les pick'ems de tournoi déjà pris cette saison
+//  (seulement le format "finals" non annulé : les anciens pick'em
+//   et les pick'em annulés ne comptent pas dans la limite)
 // ----------------------------------------------------------
 // Petit cache court pour éviter de recompter à chaque changement d'onglet jeu
 window._tournCountCache = window._tournCountCache || {}; // uid -> { at, count }
@@ -82,7 +119,10 @@ async function getSeasonTournamentPredictionsCount(uid, { skipCache = false } = 
       .where('uid', '==', uid)
       .where('createdAt', '>=', seasonStart.toISOString())
       .get();
-    const count = snap.size;
+    const count = snap.docs.filter(d => {
+      const p = d.data();
+      return p.format === 'finals' && p.result !== 'cancelled';
+    }).length;
     window._tournCountCache[uid] = { at: Date.now(), count };
     return count;
   } catch(e) {
@@ -191,7 +231,7 @@ async function loadTournamentsByGame(gameKey) {
   const user = window.FirebaseService?.getCurrentUser();
 
   if (tournaments.length === 0) {
-    content.innerHTML = '<div class="lb-empty">Aucun tournoi en cours ou à venir pour ce jeu.</div>';
+    content.innerHTML = '<div class="lb-empty">Aucune phase finale (playoffs) en cours ou à venir pour ce jeu.</div>';
     return;
   }
 
@@ -206,16 +246,15 @@ async function loadTournamentsByGame(gameKey) {
   }
 
   content.innerHTML = usageBannerHtml + tournaments.map(t => {
-    const isRunning = t.begin_at && new Date(t.begin_at) <= new Date();
+    const isRunning = isTournamentStarted(t);
     const date = t.begin_at ? new Date(t.begin_at).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' }) : '—';
-    const teams = (t.teams || []).slice(0, 16);
 
     return `
       <div class="tourn-card" id="tourn-${t.id}">
         <div class="tourn-card-header" style="border-left:3px solid ${accent}">
           <div class="tourn-card-info">
-            <span class="tourn-card-name">${t.name}</span>
-            <span class="tourn-card-league">${t.league?.name || ''} · ${date}</span>
+            <span class="tourn-card-name">${tournEscape(t.name)}</span>
+            <span class="tourn-card-league">${tournEscape(t.league?.name || '')} · ${date}</span>
           </div>
           <span class="tourn-status-pill ${isRunning ? 'live' : 'upcoming'}">${isRunning ? '🔴 EN COURS' : '📅 À venir'}</span>
         </div>
@@ -228,20 +267,35 @@ async function loadTournamentsByGame(gameKey) {
 
   // Charger les prédictions existantes pour chaque tournoi
   if (user) {
-    await Promise.all(tournaments.map(t => loadTournamentPredForm(t, user.uid, accent)));
+    await Promise.all(tournaments.map(t => loadTournamentPredForm({ ...t, gameKey }, user.uid, accent)));
+  } else {
+    tournaments.forEach(t => {
+      const body = document.getElementById(`tourn-body-${t.id}`);
+      if (body) body.innerHTML = '<div class="tourn-pending">Connecte-toi pour faire ton pick\'em.</div>';
+    });
   }
 }
 
+// t : { id, name, teams: [{ id, name, image_url }], begin_at, gameKey, teamCount? }
 async function loadTournamentPredForm(t, uid, accent) {
   const body = document.getElementById(`tourn-body-${t.id}`);
   if (!body) return;
 
   const existing = await getTournamentPrediction(uid, t.id);
-  const teams = (t.teams || []).slice(0, 16);
-
   if (existing) {
-    // Afficher la prédiction existante
     body.innerHTML = renderExistingPred(existing, accent);
+    return;
+  }
+
+  // Le pick'em ferme au début du tournoi
+  if (isTournamentStarted(t)) {
+    body.innerHTML = '<div class="tourn-locked"><div class="tourn-locked-text">🔒 Pick\'em fermé : le tournoi a commencé.</div></div>';
+    return;
+  }
+
+  const teams = (t.teams || []).filter(team => team && team.id != null);
+  if (teams.length < 2) {
+    body.innerHTML = '<div class="tourn-locked"><div class="tourn-locked-text">Les équipes de ce tournoi ne sont pas encore connues.</div></div>';
     return;
   }
 
@@ -249,66 +303,105 @@ async function loadTournamentPredForm(t, uid, accent) {
   const isPremium  = !!window._tournIsPremium;
   const seasonUsed = window._tournSeasonUsed || 0;
   if (!isPremium && seasonUsed >= TOURN_FREE_LIMIT) {
-    body.innerHTML = `
-      <div class="tourn-locked">
-        <div class="tourn-locked-text">🔒 Limite de ${TOURN_FREE_LIMIT} pick'ems de tournoi atteinte pour cette saison.</div>
-        <button class="premium-cta-btn" onclick="showPremiumModal()">Passer Premium pour des pick'ems illimités</button>
-      </div>
-    `;
+    body.innerHTML = renderTournLocked();
     return;
   }
 
-  // Formulaire de prédiction
-  body.innerHTML = `
-    <div class="tourn-pred-form" data-tourn-id="${t.id}">
-      <div class="tourn-section-title">🎯 Choisis les 4 meilleures équipes</div>
-      <div class="tourn-teams-grid" id="semis-grid-${t.id}">
-        ${teams.map(team => `
-          <button class="tourn-team-btn" 
-            onclick="toggleSemiTeam(this, '${t.id}', '${team.name.replace(/'/g, "\\'")}')"
-            data-team="${team.name}">
-            ${team.image_url ? `<img src="${team.image_url}" class="tourn-team-logo" onerror="this.style.display='none'">` : ''}
-            <span class="tourn-team-name">${team.name}</span>
-          </button>
-        `).join('')}
-      </div>
-      <div class="tourn-section-title" style="margin-top:16px">🏆 Choisis le gagnant / 1er du classement</div>
-      <div class="tourn-teams-grid" id="winner-grid-${t.id}">
-        ${teams.map(team => `
-          <button class="tourn-team-btn winner-btn" 
-            onclick="selectWinnerTeam(this, '${t.id}', '${team.name.replace(/'/g, "\\'")}')"
-            data-team="${team.name}">
-            ${team.image_url ? `<img src="${team.image_url}" class="tourn-team-logo" onerror="this.style.display='none'">` : ''}
-            <span class="tourn-team-name">${team.name}</span>
-          </button>
-        `).join('')}
-      </div>
-      <div class="tourn-pred-summary" id="summary-${t.id}">
-        <span class="tourn-semis-count">0/4 demi-finalistes</span>
-        <span class="tourn-winner-name">Aucun gagnant</span>
-      </div>
-      <button class="tourn-confirm-btn" id="confirm-${t.id}" 
-        onclick="confirmTournPred('${t.id}', '${t.name.replace(/'/g, "\\'")}', '${t.game?.slug || ''}')" 
-        disabled>
-        Confirmer mes prédictions (+35 pts max)
-      </button>
-    </div>
-  `;
+  const teamCount = t.teamCount || teams.length;
 
   // Store local pour ce tournoi
   window._tournPreds = window._tournPreds || {};
-  window._tournPreds[t.id] = { semis: [], winner: null };
+  window._tournPreds[t.id] = {
+    t: { id: t.id, name: t.name, begin_at: t.begin_at || null, teamCount, gameKey: t.gameKey || null },
+    teams: Object.fromEntries(teams.map(team => [String(team.id), { id: Number(team.id), name: team.name, image_url: team.image_url || null }])),
+    finalists: [],   // ids
+    winner: null,    // id
+  };
+
+  body.innerHTML = `
+    <div class="tourn-pred-form" data-tourn-id="${t.id}">
+      <div class="tourn-section-title">🎯 Choisis les 2 finalistes</div>
+      <div class="tourn-teams-grid" id="finalists-grid-${t.id}">
+        ${teams.map(team => renderTeamButton(t.id, team, 'toggleFinalistTeam')).join('')}
+      </div>
+      <div class="tourn-section-title" style="margin-top:16px">🏆 Choisis le vainqueur parmi tes 2 finalistes</div>
+      <div class="tourn-teams-grid" id="winner-grid-${t.id}">
+        <div class="tourn-pending">Choisis d'abord tes 2 finalistes.</div>
+      </div>
+      <div class="tourn-pred-summary" id="summary-${t.id}">
+        <span class="tourn-finalists-count">0/2 finalistes</span>
+        <span class="tourn-winner-name">Aucun vainqueur</span>
+      </div>
+      <button class="tourn-confirm-btn" id="confirm-${t.id}" onclick="confirmTournPred('${t.id}')" disabled>
+        Confirmer mon pick'em (+${tournMaxPoints(teamCount)} pts max)
+      </button>
+    </div>
+  `;
+}
+
+function renderTeamButton(tournId, team, handler) {
+  return `
+    <button class="tourn-team-btn${handler === 'selectWinnerTeam' ? ' winner-btn' : ''}"
+      onclick="${handler}(this, '${tournId}', '${Number(team.id)}')"
+      data-team-id="${Number(team.id)}">
+      ${team.image_url ? `<img src="${tournEscape(team.image_url)}" class="tourn-team-logo" onerror="this.style.display='none'">` : ''}
+      <span class="tourn-team-name">${tournEscape(team.name)}</span>
+    </button>`;
+}
+
+function renderTournLocked() {
+  return `
+    <div class="tourn-locked">
+      <div class="tourn-locked-text">🔒 Limite de ${TOURN_FREE_LIMIT} pick'ems de tournoi atteinte pour cette saison.</div>
+      <button class="premium-cta-btn" onclick="showPremiumModal()">Passer Premium pour des pick'ems illimités</button>
+    </div>
+  `;
+}
+
+const TOURN_CANCEL_LABELS = {
+  old_format:         'ancien format de pick\'em, il ne compte pas dans ta limite',
+  late:               'créé après le début du tournoi',
+  quota:              `limite de ${TOURN_FREE_LIMIT} pick'ems gratuits par saison dépassée`,
+  invalid_tournament: 'ce tournoi n\'est pas éligible au pick\'em',
+  no_result:          'aucun résultat disponible pour ce tournoi',
+};
+
+function renderTournResult(pred) {
+  // Ancien format (4 demi-finalistes) : annulé, même si le Worker ne l'a pas encore marqué
+  if (pred.format !== 'finals' || pred.result === 'cancelled') {
+    const reason = TOURN_CANCEL_LABELS[pred.format !== 'finals' ? 'old_format' : pred.cancelReason];
+    return `<div class="tourn-result-badge" style="color:var(--text3)">🚫 Annulé${reason ? ' : ' + reason : ''}</div>`;
+  }
+  if (pred.result === 'perfect') return `<div class="tourn-result-badge">🏆 Parfait ! +${pred.points} pts</div>`;
+  if (pred.result === 'partial') return `<div class="tourn-result-badge">✅ ${pred.points} pts gagnés</div>`;
+  if (pred.result === 'wrong')   return '<div class="tourn-result-badge">❌ Manqué</div>';
+  return '<div class="tourn-pending">⏳ En attente du résultat</div>';
 }
 
 function renderExistingPred(pred, accent) {
-  const semisHtml = pred.semis.map(s => `<span class="tourn-pred-tag" style="border-color:${accent}40;color:${accent}">${s}</span>`).join('');
+  const tag = name => `<span class="tourn-pred-tag" style="border-color:${accent}40;color:${accent}">${tournEscape(name)}</span>`;
+  const winnerTag = name => `<span class="tourn-pred-tag winner" style="border-color:#fbbf2440;color:#fbbf24">${tournEscape(name)}</span>`;
+
+  if (pred.format === 'finals') {
+    return `
+      <div class="tourn-existing-pred">
+        <div class="tourn-pred-label">🎯 Tes finalistes :</div>
+        <div class="tourn-pred-tags">${(pred.finalistNames || []).map(tag).join('')}</div>
+        <div class="tourn-pred-label" style="margin-top:10px">🏆 Ton vainqueur :</div>
+        ${winnerTag(pred.winnerName || '?')}
+        ${renderTournResult(pred)}
+      </div>
+    `;
+  }
+
+  // Ancien format : 4 demi-finalistes + gagnant (noms)
   return `
     <div class="tourn-existing-pred">
       <div class="tourn-pred-label">🎯 Tes demi-finalistes :</div>
-      <div class="tourn-pred-tags">${semisHtml}</div>
+      <div class="tourn-pred-tags">${(pred.semis || []).map(tag).join('')}</div>
       <div class="tourn-pred-label" style="margin-top:10px">🏆 Ton gagnant :</div>
-      <span class="tourn-pred-tag winner" style="border-color:#fbbf2440;color:#fbbf24">${pred.winner}</span>
-      ${pred.result ? `<div class="tourn-result-badge">${pred.result === 'partial' ? `✅ ${pred.points} pts gagnés` : pred.result === 'perfect' ? '🏆 Parfait !' : '❌ Manqué'}</div>` : '<div class="tourn-pending">⏳ En attente du résultat</div>'}
+      ${winnerTag(pred.winner || '?')}
+      ${renderTournResult(pred)}
     </div>
   `;
 }
@@ -316,28 +409,48 @@ function renderExistingPred(pred, accent) {
 // ----------------------------------------------------------
 //  Interactions formulaire
 // ----------------------------------------------------------
-function toggleSemiTeam(btn, tournId, teamName) {
+function toggleFinalistTeam(btn, tournId, teamId) {
   const store = window._tournPreds?.[tournId];
   if (!store) return;
+  const id = Number(teamId);
 
-  if (btn.classList.contains('selected')) {
+  if (store.finalists.includes(id)) {
     btn.classList.remove('selected');
-    store.semis = store.semis.filter(s => s !== teamName);
+    store.finalists = store.finalists.filter(f => f !== id);
+    if (store.winner === id) store.winner = null;
   } else {
-    if (store.semis.length >= 4) return; // Max 4
+    if (store.finalists.length >= 2) return; // Max 2
     btn.classList.add('selected');
-    store.semis.push(teamName);
+    store.finalists.push(id);
   }
+  renderWinnerGrid(tournId);
   updateTournSummary(tournId);
 }
 
-function selectWinnerTeam(btn, tournId, teamName) {
+// Le vainqueur se choisit uniquement parmi les 2 finalistes
+function renderWinnerGrid(tournId) {
+  const store = window._tournPreds?.[tournId];
+  const grid  = document.getElementById(`winner-grid-${tournId}`);
+  if (!store || !grid) return;
+  if (store.finalists.length < 2) {
+    grid.innerHTML = '<div class="tourn-pending">Choisis d\'abord tes 2 finalistes.</div>';
+    return;
+  }
+  grid.innerHTML = store.finalists.map(id => renderTeamButton(tournId, store.teams[String(id)], 'selectWinnerTeam')).join('');
+  if (store.winner != null) {
+    grid.querySelector(`[data-team-id="${store.winner}"]`)?.classList.add('selected');
+  }
+}
+
+function selectWinnerTeam(btn, tournId, teamId) {
   const store = window._tournPreds?.[tournId];
   if (!store) return;
+  const id = Number(teamId);
+  if (!store.finalists.includes(id)) return;
 
   document.querySelectorAll(`#winner-grid-${tournId} .tourn-team-btn`).forEach(b => b.classList.remove('selected'));
   btn.classList.add('selected');
-  store.winner = teamName;
+  store.winner = id;
   updateTournSummary(tournId);
 }
 
@@ -349,35 +462,36 @@ function updateTournSummary(tournId) {
   const confirmBtn = document.getElementById(`confirm-${tournId}`);
   if (!summary || !confirmBtn) return;
 
-  const semisEl = summary.querySelector('.tourn-semis-count');
+  const countEl  = summary.querySelector('.tourn-finalists-count');
   const winnerEl = summary.querySelector('.tourn-winner-name');
-  if (semisEl) semisEl.textContent = `${store.semis.length}/4 demi-finalistes`;
-  if (winnerEl) winnerEl.textContent = store.winner ? `Gagnant : ${store.winner}` : 'Aucun gagnant';
+  if (countEl)  countEl.textContent = `${store.finalists.length}/2 finalistes`;
+  if (winnerEl) winnerEl.textContent = store.winner != null ? `Vainqueur : ${store.teams[String(store.winner)]?.name || '?'}` : 'Aucun vainqueur';
 
-  confirmBtn.disabled = store.semis.length < 4 || !store.winner;
+  confirmBtn.disabled = store.finalists.length !== 2 || store.winner == null || !store.finalists.includes(store.winner);
 }
 
-async function confirmTournPred(tournId, tournName, gameSlug) {
+async function confirmTournPred(tournId) {
   const user = window.FirebaseService?.getCurrentUser();
   if (!user) { showAuthModal('login'); return; }
 
   const store = window._tournPreds?.[tournId];
-  if (!store || store.semis.length < 4 || !store.winner) return;
+  if (!store || store.finalists.length !== 2 || store.winner == null || !store.finalists.includes(store.winner)) return;
+
+  const body = document.getElementById(`tourn-body-${tournId}`);
+
+  // Le tournoi a pu commencer pendant que la page était ouverte
+  if (isTournamentStarted(store.t)) {
+    if (body) body.innerHTML = '<div class="tourn-locked"><div class="tourn-locked-text">🔒 Pick\'em fermé : le tournoi a commencé.</div></div>';
+    return;
+  }
 
   // Re-vérifie la limite au moment de confirmer (sécurité contre plusieurs onglets ouverts)
-  // skipCache: on veut le compte réel, pas une valeur en cache de 60s
+  // skipCache: on veut le compte réel, pas une valeur en cache de 60s.
+  // Le Worker annule de toute façon un 4e pick'em gratuit dans la même saison.
   if (!window._tournIsPremium) {
     const currentCount = await getSeasonTournamentPredictionsCount(user.uid, { skipCache: true });
     if (currentCount >= TOURN_FREE_LIMIT) {
-      const body = document.getElementById(`tourn-body-${tournId}`);
-      if (body) {
-        body.innerHTML = `
-          <div class="tourn-locked">
-            <div class="tourn-locked-text">🔒 Limite de ${TOURN_FREE_LIMIT} pick'ems de tournoi atteinte pour cette saison.</div>
-            <button class="premium-cta-btn" onclick="showPremiumModal()">Passer Premium pour des pick'ems illimités</button>
-          </div>
-        `;
-      }
+      if (body) body.innerHTML = renderTournLocked();
       return;
     }
   }
@@ -385,11 +499,12 @@ async function confirmTournPred(tournId, tournName, gameSlug) {
   const btn = document.getElementById(`confirm-${tournId}`);
   if (btn) { btn.disabled = true; btn.textContent = 'Sauvegarde...'; }
 
-  // Trouver le jeu depuis le slug
-  const gameKey = Object.entries(EsportAPI.GAME_CONFIG).find(([, c]) => c.slug === gameSlug)?.[0] || gameSlug;
+  const finalists = store.finalists.map(id => store.teams[String(id)]);
+  const winner    = store.teams[String(store.winner)];
+  const gameKey   = store.t.gameKey;
 
   try {
-    await saveTournamentPrediction(user.uid, tournId, gameKey, tournName, store.semis, store.winner);
+    await saveTournamentPrediction(user.uid, store.t, gameKey, finalists, winner);
     window._tournSeasonUsed = (window._tournSeasonUsed || 0) + 1;
     window._tournCountCache[user.uid] = { at: Date.now(), count: window._tournSeasonUsed };
     delete window._tournUserPredsCache[user.uid]; // stats avancées à rafraîchir
@@ -397,16 +512,19 @@ async function confirmTournPred(tournId, tournName, gameSlug) {
     // Son de validation
     if (window.playPredictionSound) playPredictionSound();
 
-    // Recharger le formulaire
     const cfg = EsportAPI.GAME_CONFIG[gameKey];
     const colors = window.GENRE_COLORS?.[cfg?.genre] || {};
-    const body = document.getElementById(`tourn-body-${tournId}`);
     if (body) {
-      body.innerHTML = renderExistingPred({ semis: store.semis, winner: store.winner, result: null }, colors.accent || '#a78bfa');
+      body.innerHTML = renderExistingPred({
+        format: 'finals',
+        finalistNames: finalists.map(f => f.name),
+        winnerName: winner.name,
+        result: null,
+      }, colors.accent || '#a78bfa');
     }
   } catch(e) {
     console.error('[Tournaments] confirmTournPred:', e);
-    if (btn) { btn.disabled = false; btn.textContent = 'Confirmer mes prédictions'; }
+    if (btn) { btn.disabled = false; btn.textContent = 'Confirmer mon pick\'em'; }
   }
 }
 
@@ -416,7 +534,7 @@ async function confirmTournPred(tournId, tournName, gameSlug) {
 window.showTournamentsPage  = showTournamentsPage;
 window.closeTournamentsPage = closeTournamentsPage;
 window.selectTournGame      = selectTournGame;
-window.toggleSemiTeam       = toggleSemiTeam;
+window.toggleFinalistTeam   = toggleFinalistTeam;
 window.selectWinnerTeam     = selectWinnerTeam;
 window.confirmTournPred     = confirmTournPred;
 

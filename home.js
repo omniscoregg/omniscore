@@ -155,8 +155,8 @@ async function renderHomeUserAvatar() {
     const pts     = profile.points || 0;
     const rank    = window.getSeasonRank ? window.getSeasonRank(pts) : { color: '#a78bfa', name: 'Bronze', icon: '🥉' };
     const initials = (profile.username || '?')[0].toUpperCase();
-    const gravatarUrl = typeof md5 === 'function'
-      ? 'https://www.gravatar.com/avatar/' + md5((profile.email||'').trim().toLowerCase()) + '?s=80&d=404'
+    const gravatarUrl = profile.avatarHash
+      ? 'https://www.gravatar.com/avatar/' + profile.avatarHash + '?s=80&d=404'
       : null;
 
     const frameClass = 'rank-frame-' + rank.name.toLowerCase().replace(/[îâêàùé]/g, c => ({'î':'i','â':'a','ê':'e','à':'a','ù':'u','é':'e'}[c]||c));
@@ -194,7 +194,7 @@ async function renderHomeLeaderboard() {
     let rank = 1;
     snap.forEach(doc => {
       const d = doc.data();
-      const name     = d.username || d.email?.split('@')[0] || 'Joueur';
+      const name     = d.username || 'Joueur';
       const pts      = d.points || 0;
       const streak   = d.streak || 0;
       const rankInfo = _getHomeRank(pts);

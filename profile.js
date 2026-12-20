@@ -5,13 +5,18 @@
 // ----------------------------------------------------------
 //  Avatar — Gravatar + fallback initiales colorées
 // ----------------------------------------------------------
-async function getAvatarHtml(email, username, color, size, points, premium) {
+// avatarHash : empreinte MD5 de l'e-mail (champ users.avatarHash). L'e-mail
+// lui-même n'est plus stocké dans le document users, lisible par tous.
+function gravatarUrlFromHash(avatarHash, size) {
+  return avatarHash ? 'https://www.gravatar.com/avatar/' + avatarHash + '?s=' + size + '&d=404' : null;
+}
+window.gravatarUrlFromHash = gravatarUrlFromHash;
+
+async function getAvatarHtml(avatarHash, username, color, size, points, premium) {
   size   = size || 64;
   points = points || 0;
   const initials    = (username || '?')[0].toUpperCase();
-  const gravatarUrl = typeof md5 === 'function'
-    ? 'https://www.gravatar.com/avatar/' + md5((email||'').trim().toLowerCase()) + '?s=' + size + '&d=404'
-    : null;
+  const gravatarUrl = gravatarUrlFromHash(avatarHash, size);
   const rankObj    = window.getSeasonRank ? window.getSeasonRank(points) : { name: 'Bronze', color: '#cd7f32' };
   const frameClass = 'rank-frame-' + rankObj.name.toLowerCase().replace(/[îâêàùé]/g, c => ({'î':'i','â':'a','ê':'e','à':'a','ù':'u','é':'e'}[c]||c));
 
@@ -148,7 +153,7 @@ async function loadProfileContent(user) {
         <div id="profile-avatar-container"></div>
         <div class="profile-info">
           <div class="profile-username">${profile.username}</div>
-          <div class="profile-email">${profile.email ? profile.email.replace(/(.{2}).*(@.*)/, '$1***$2') : ''}</div>
+          <div class="profile-email">${user.email ? user.email.replace(/(.{2}).*(@.*)/, '$1***$2') : ''}</div>
           <div class="profile-since">Membre depuis ${formatDate(profile.createdAt)}</div>
           ${window.renderSeasonRankBadge ? window.renderSeasonRankBadge(profile.points, rank || 9999, 'normal') : (window.renderRankBadge ? window.renderRankBadge(profile.points, rank || 9999, 'normal') : '')}
           <div class="profile-premium-slot">
@@ -281,7 +286,7 @@ async function loadProfileContent(user) {
     const avatarColor = window.getSeasonRank ? window.getSeasonRank(profile.points || 0).color : '#a78bfa';
     const avatarContainer = document.getElementById('profile-avatar-container');
     if (avatarContainer) {
-      getAvatarHtml(profile.email || '', profile.username || '?', avatarColor, 64, profile.points || 0, profile.premium).then(html => {
+      getAvatarHtml(profile.avatarHash || '', profile.username || '?', avatarColor, 64, profile.points || 0, profile.premium).then(html => {
         avatarContainer.innerHTML = html;
       });
     }
@@ -313,7 +318,7 @@ async function getUserPredictionsLocal(uid) {
 }
 
 function calculateStreak(predictions) {
-  const resolved = predictions.filter(p => p.result !== null).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+  const resolved = predictions.filter(p => window.isResolvedPred(p)).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
   let streak = 0;
   for (const p of resolved) {
     if (p.result === 'correct' || p.result === 'perfect') streak++;
@@ -326,7 +331,7 @@ function renderPredRow(p) {
   const resultColors = { correct: '#4ade80', wrong: '#f87171', perfect: '#fbbf24' };
   const borderClass = { correct: 'pred-border-correct', wrong: 'pred-border-wrong', perfect: 'pred-border-perfect' }[p.result] || '';
   const dotColor = resultColors[p.result] || 'var(--text3)';
-  const pts    = p.result ? `+${p.points} pts` : '';
+  const pts    = p.result === 'cancelled' ? 'Match annulé' : p.result ? `+${p.points} pts` : '';
   const score  = (p.predictedScore1 !== null && p.predictedScore2 !== null)
     ? ` (${p.predictedScore1}-${p.predictedScore2})` : '';
   const cfg    = EsportAPI.GAME_CONFIG[p.game];
@@ -394,7 +399,7 @@ function renderPredHistoryByGame(preds) {
     const accent = colors.accent || '#a78bfa';
     const label  = cfg?.label || game;
 
-    const resolved = gamePreds.filter(p => p.result !== null);
+    const resolved = gamePreds.filter(p => window.isResolvedPred(p));
     const correct  = gamePreds.filter(p => p.result === 'correct' || p.result === 'perfect').length;
     const perfect  = gamePreds.filter(p => p.result === 'perfect').length;
     const pct      = resolved.length > 0 ? Math.round((correct / resolved.length) * 100) : 0;
@@ -409,7 +414,7 @@ function renderPredHistoryByGame(preds) {
 
     const tournoiHtml = Object.entries(byTournoi).map(([tournoi, tPreds]) => {
       const tCorrect = tPreds.filter(p => p.result === 'correct' || p.result === 'perfect').length;
-      const tResolved = tPreds.filter(p => p.result !== null).length;
+      const tResolved = tPreds.filter(p => window.isResolvedPred(p)).length;
       const tPct = tResolved > 0 ? Math.round((tCorrect / tResolved) * 100) : 0;
       return `
         <div class="pred-tournoi-group">
@@ -505,7 +510,7 @@ async function showSeasonRecap() {
 
     // Meilleure série de la saison (streak le plus long, pas seulement l'actuelle)
     const resolvedSeason = seasonPreds
-      .filter(p => p.result !== null)
+      .filter(p => window.isResolvedPred(p))
       .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
     let bestStreak = 0, curStreak = 0;
     resolvedSeason.forEach(p => {
@@ -633,7 +638,7 @@ async function showAdvancedStats() {
 
     // 2. Meilleure série all-time (toute la carrière, pas juste la saison en cours)
     const resolvedAll = predictions
-      .filter(p => p.result !== null)
+      .filter(p => window.isResolvedPred(p))
       .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
     let bestStreakAll = 0, curStreakAll = 0;
     resolvedAll.forEach(p => {
@@ -668,8 +673,10 @@ async function showAdvancedStats() {
 
     // 4. Comparaison matchs vs tournois
     const matchStats    = window.computePredictionStats(predictions);
-    const tournResolved = tournamentPreds.filter(t => t.result !== null);
-    const tournSuccess  = tournamentPreds.filter(t => t.result === 'partial' || t.result === 'perfect').length;
+    // Les pick'em annulés (ancien format, hors délai, hors limite) ne comptent pas
+    const tournValid    = tournamentPreds.filter(t => t.format === 'finals' && t.result !== 'cancelled');
+    const tournResolved = tournValid.filter(t => t.result != null);
+    const tournSuccess  = tournValid.filter(t => t.result === 'partial' || t.result === 'perfect').length;
     const tournPct      = tournResolved.length > 0 ? Math.round((tournSuccess / tournResolved.length) * 100) : 0;
 
     content.innerHTML = `
@@ -712,7 +719,7 @@ async function showAdvancedStats() {
             <div class="profile-stat-label">Réussite matchs</div>
           </div>
           <div class="profile-stat">
-            <div class="profile-stat-value">${tournamentPreds.length}</div>
+            <div class="profile-stat-value">${tournValid.length}</div>
             <div class="profile-stat-label">Pick'ems tournoi</div>
           </div>
           <div class="profile-stat">
@@ -797,11 +804,10 @@ async function startCheckout(priceId) {
   if (btn) { btn.disabled = true; btn.textContent = 'Redirection...'; }
 
   try {
-    const profile = await window.FirebaseService.getUserProfile(user.uid);
     const res = await fetch(BILLING_WORKER_URL + '/create-checkout-session', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ uid: user.uid, priceId, email: profile?.email || user.email || '' }),
+      body: JSON.stringify({ uid: user.uid, priceId, email: user.email || '' }),
     });
     const data = await res.json();
     if (data.url) {

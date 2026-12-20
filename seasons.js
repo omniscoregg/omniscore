@@ -168,21 +168,8 @@ return userSnap.data()?.points || 0;
   } catch(e) { return 0; }
 }
 
-async function addSeasonPoints(uid, pts) {
-  try {
-    const season = getCurrentSeason();
-    const ref    = firebase.firestore()
-      .collection('users').doc(uid)
-      .collection('seasons').doc(season.seasonKey);
-    await ref.set({
-      points:    firebase.firestore.FieldValue.increment(pts),
-      seasonId:  season.id,
-      seasonKey: season.seasonKey,
-      year:      season.year,
-      updatedAt: new Date().toISOString(),
-    }, { merge: true });
-  } catch(e) { console.error('[Season] addSeasonPoints:', e); }
-}
+// Les points de saison sont écrits uniquement par le Worker resolver
+// (addSeasonPoints côté navigateur supprimée : elle n'était appelée nulle part).
 
 // ----------------------------------------------------------
 //  Firebase — classement saisonnier
@@ -389,8 +376,8 @@ async function renderSeasonLeaderboard(container, lang) {
       const frameClass = 'rank-frame-' + rank.name.toLowerCase().replace(/[îâêàùé]/g, c => ({'î':'i','â':'a','ê':'e','à':'a','ù':'u','é':'e'}[c]||c));
       const isPremium  = !!profile.premium;
       const initials   = (username || '?')[0].toUpperCase();
-      const gravatarUrl = (typeof md5 === 'function' && profile.email)
-        ? 'https://www.gravatar.com/avatar/' + md5(profile.email.trim().toLowerCase()) + '?s=36&d=404'
+      const gravatarUrl = profile.avatarHash
+        ? 'https://www.gravatar.com/avatar/' + profile.avatarHash + '?s=36&d=404'
         : null;
       const avatarHtml = '<div class="lb-avatar-frame ' + frameClass + (isPremium ? ' is-premium' : '') + '" style="--rank-color:' + rank.color + '">'
         + '<div class="lb-avatar-photo">'
@@ -429,7 +416,6 @@ window.getPreviousSeason    = getPreviousSeason;
 window.getDaysLeftInSeason  = getDaysLeftInSeason;
 window.getSeasonRank        = getSeasonRank;
 window.getSeasonPoints      = getSeasonPoints;
-window.addSeasonPoints      = addSeasonPoints;
 window.getSeasonLeaderboard = getSeasonLeaderboard;
 window.getUserSeasonArchives = getUserSeasonArchives;
 window.saveSeasonBadge      = saveSeasonBadge;

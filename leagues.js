@@ -20,6 +20,7 @@ async function createLeague(uid, username, leagueName, tournament) {
     leagueData.tournamentDisplayName = tournament.displayName || tournament.name;
     leagueData.tournamentGame  = tournament.game;
     leagueData.tournamentTeams = tournament.teams || [];
+    leagueData.tournamentBeginAt = tournament.beginAt || null;
   }
   const leagueRef = await firebase.firestore().collection('leagues').add(leagueData);
 
@@ -41,6 +42,7 @@ async function linkLeagueToTournament(leagueId, tournament) {
     tournamentDisplayName: tournament.displayName || tournament.name,
     tournamentGame:  tournament.game,
     tournamentTeams: tournament.teams || [],
+    tournamentBeginAt: tournament.beginAt || null,
   });
 }
 
@@ -389,7 +391,9 @@ function getSelectedLeagueTournament(selectId) {
     name:  t.league?.name || t.name,
     displayName: t.league?.name ? t.league.name + ' — ' + t.name : t.name,
     game:  gameKey,
-    teams: (t.teams || []).slice(0, 16).map(team => ({ name: team.name, image_url: team.image_url || null })),
+    // L'identifiant PandaScore des équipes sert au pick'em (format "finals")
+    teams: (t.teams || []).map(team => ({ id: team.id, name: team.name, image_url: team.image_url || null })),
+    beginAt: t.begin_at || null,
   };
 }
 
@@ -509,15 +513,12 @@ async function handleDeleteLeague(leagueId) {
   if (!user) return;
   if (!confirm('Supprimer définitivement cette ligue ? Tous les membres seront exclus.')) return;
   try {
-    // Supprimer la ligue de tous les membres
-    const leagueSnap = await firebase.firestore().collection('leagues').doc(leagueId).get();
-    if (!leagueSnap.exists) return;
-    const members = leagueSnap.data().members || [];
-    await Promise.all(members.map(m =>
-      firebase.firestore().collection('users').doc(m.uid).update({
-        leagues: firebase.firestore.FieldValue.arrayRemove(leagueId)
-      })
-    ));
+    // On ne touche plus au document "users" des autres membres (les règles
+    // Firestore l'interdisent) : getUserLeagues ignore déjà les ligues supprimées.
+    // Le créateur retire seulement la ligue de sa propre liste.
+    await firebase.firestore().collection('users').doc(user.uid).update({
+      leagues: firebase.firestore.FieldValue.arrayRemove(leagueId)
+    });
     // Supprimer la ligue
     await firebase.firestore().collection('leagues').doc(leagueId).delete();
     showLeaguesPage();
@@ -617,12 +618,32 @@ async function showLeaguePickemModal(leagueId) {
   modal.addEventListener('click', e => { if (e.target === modal) modal.remove(); });
 
   // Reconstruire un objet "tournoi" compatible avec loadTournamentPredForm (tournaments.js)
+  const teams = league.tournamentTeams || [];
   const t = {
-    id:   league.tournamentId,
-    name: league.tournamentName,
-    teams: league.tournamentTeams || [],
-    game: { slug: cfg?.slug || '' },
+    id:       league.tournamentId,
+    name:     league.tournamentName,
+    teams,
+    begin_at: league.tournamentBeginAt || null,
+    gameKey:  league.tournamentGame,
   };
+
+  // Ligue liée avant le pick'em "finals" : pas d'identifiant d'équipe ni de date de début
+  const isLegacyLink = league.tournamentBeginAt === undefined || teams.some(team => team.id == null);
+  if (isLegacyLink) {
+    const existing = await getTournamentPrediction(user.uid, league.tournamentId);
+    const body = document.getElementById(`tourn-body-${league.tournamentId}`);
+    if (!body) return;
+    body.innerHTML = existing
+      ? renderExistingPred(existing, accent)
+      : '<div class="tourn-locked"><div class="tourn-locked-text">Cette ligue est liée à l\'ancien format de pick\'em. Le créateur doit la relier à nouveau à un tournoi (phase finale).</div></div>';
+    return;
+  }
+
+  // Statut Premium et compteur de la saison (normalement chargés par la page Tournois)
+  const profile = await window.FirebaseService.getUserProfile(user.uid);
+  window._tournIsPremium  = !!profile?.premium;
+  window._tournSeasonUsed = window._tournIsPremium ? 0 : await getSeasonTournamentPredictionsCount(user.uid);
+
   await loadTournamentPredForm(t, user.uid, accent);
 }
 

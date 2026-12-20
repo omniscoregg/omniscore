@@ -14,11 +14,15 @@ let authModalMode  = 'login';
 // ----------------------------------------------------------
 async function register(email, password, username) {
   const cred = await auth.createUserWithEmailAndPassword(email, password);
-  await db.collection('users').doc(cred.user.uid).set({
-    username, email, points: 0, predictions: 0, correct: 0,
+  // L'e-mail reste dans Firebase Auth : le document users est lisible par tous,
+  // on n'y stocke que l'empreinte MD5 utilisée par Gravatar pour l'avatar.
+  const profile = {
+    username, points: 0, predictions: 0, correct: 0,
     favorites: [], favoriteGames: [],
     createdAt: new Date().toISOString(),
-  });
+  };
+  if (typeof md5 === 'function') profile.avatarHash = md5(email.trim().toLowerCase());
+  await db.collection('users').doc(cred.user.uid).set(profile);
   return cred.user;
 }
 
@@ -41,6 +45,9 @@ async function savePrediction(uid, matchId, game, team1, team2, predictedWinner,
     predictedScore1, predictedScore2,
     matchStartTime, // ISO string — permet à la règle Firestore de vérifier "avant le début du match" pour la modif Premium
     result: null, points: 0, createdAt: new Date().toISOString(),
+    // Série d'activité quotidienne : comptée par le Worker resolver à partir
+    // de createdAtServer, imposé par les règles (heure du serveur).
+    createdAtServer: firebase.firestore.FieldValue.serverTimestamp(),
   });
   await db.collection('users').doc(uid).update({
     predictions: firebase.firestore.FieldValue.increment(1)
@@ -134,9 +141,9 @@ async function getLeaderboardByGame(game, limitCount = 20) {
     try {
       const userSnap = await db.collection('users').doc(u.uid).get();
       const data = userSnap.exists ? userSnap.data() : {};
-      u.username = data.username || '—';
-      u.email    = data.email    || '';
-      u.premium  = !!data.premium;
+      u.username   = data.username   || '—';
+      u.avatarHash = data.avatarHash || '';
+      u.premium    = !!data.premium;
     } catch(e) { u.username = '—'; }
   }));
 
@@ -194,7 +201,15 @@ async function getFavoriteGames(uid) {
 //  Calculer les stats agrégées à partir d'un tableau de prédictions
 //  (partagé entre profile.js et leagues.js, pour éviter la duplication)
 // ----------------------------------------------------------
+// Pronostic résolu et compté : les pronostics de matchs annulés
+// (result 'cancelled', fixé par le Worker) ne comptent ni comme gagnés ni comme ratés.
+function isResolvedPred(p) {
+  return p.result != null && p.result !== 'cancelled';
+}
+window.isResolvedPred = isResolvedPred;
+
 function computePredictionStats(preds) {
+  preds = preds.filter(p => p.result !== 'cancelled');
   const total    = preds.length;
   const correct  = preds.filter(p => p.result === 'correct' || p.result === 'perfect').length;
   const perfect  = preds.filter(p => p.result === 'perfect').length;
@@ -236,31 +251,8 @@ window.FirebaseService = {
     const snap = await db.collection('users').doc(uid).get();
     return snap.exists ? (snap.data().bestStreak || 0) : 0;
   },
-  updateDailyActivity: async (uid) => {
-    const today    = new Date().toISOString().split('T')[0]; // YYYY-MM-DD
-    const snap     = await db.collection('users').doc(uid).get();
-    const data     = snap.data() || {};
-    const lastDay  = data.lastActivityDay || '';
-    const dayStreak = data.dayStreak || 0;
-
-    if (lastDay === today) return; // Déjà compté aujourd'hui
-
-    const yesterday = new Date(Date.now() - 86400000).toISOString().split('T')[0];
-    const newDayStreak = lastDay === yesterday ? dayStreak + 1 : 1;
-
-    const updates = {
-      lastActivityDay: today,
-      dayStreak: newDayStreak,
-    };
-
-    // Bonus à 7 jours consécutifs
-    if (newDayStreak % 7 === 0) {
-      updates.points = firebase.firestore.FieldValue.increment(5);
-      console.log('[DailyStreak] Bonus +5 pts pour', uid, '- jour', newDayStreak);
-    }
-
-    await db.collection('users').doc(uid).update(updates);
-  },
+  // La série d'activité quotidienne (dayStreak, lastActivityDay) et son bonus
+  // +5 sont calculés par le Worker resolver, plus par le navigateur.
   getCurrentUser: () => auth.currentUser,
   onAuthChange: (cb) => auth.onAuthStateChanged(cb),
 };
@@ -311,10 +303,10 @@ function renderAuthBar() {
       });
     }
     // Charger l'avatar Gravatar
-    if (typeof md5 === 'function' && currentProfile.email) {
+    if (currentProfile.avatarHash) {
       const avatarWrap = document.getElementById('auth-avatar-wrap');
       if (avatarWrap) {
-        const gravatarUrl = 'https://www.gravatar.com/avatar/' + md5(currentProfile.email.trim().toLowerCase()) + '?s=30&d=404';
+        const gravatarUrl = 'https://www.gravatar.com/avatar/' + currentProfile.avatarHash + '?s=30&d=404';
         const img = new Image();
         img.onload = () => {
           const photoContainer = avatarWrap.querySelector('.lb-avatar-photo');
@@ -551,7 +543,10 @@ async function renderPredictionBtn(matchId, game, team1, team2, status, format =
       : currentProfile?.premium
         ? `<button class="pred-edit-btn" onclick="startEditPrediction('${matchId}','${game}','${t1esc}','${t2esc}','${format}')" title="Modifier ma prédiction">✏️</button>`
         : `<button class="pred-edit-btn locked" onclick="showPremiumModal()" title="Modifier sa prédiction (Premium)">✏️ 👑</button>`;
-    return `<div class="pred-existing">${existing.result ? `<span style="${badgeStyle}">${existing.points} pts</span>` : `Prédit : ${existing.predictedWinner}`}${editBtn}</div>`;
+    const resultHtml = existing.result === 'cancelled'
+      ? '<span style="color:var(--text3)">Match annulé</span>'
+      : `<span style="${badgeStyle}">${existing.points} pts</span>`;
+    return `<div class="pred-existing">${existing.result ? resultHtml : `Prédit : ${existing.predictedWinner}`}${editBtn}</div>`;
   }
   return `
     <div class="pred-buttons">
@@ -627,7 +622,6 @@ async function predict(matchId, game, team1, team2, winner, score1 = null, score
     const matchStartTime = getMatchStartTime(matchId);
     await savePrediction(currentUser.uid, matchId, game, team1, team2, winner, score1, score2, matchStartTime);
     window._predStore[matchId] = { winner, score1, score2 };
-    await window.FirebaseService.updateDailyActivity(currentUser.uid);
     currentProfile = await getUserProfile(currentUser.uid);
     renderAuthBar();
     // Nouvelle prédiction = les classements en cache ne sont plus à jour
@@ -768,11 +762,9 @@ async function loadLeaderboard(type, btn) {
     if (data.length === 0) { el.innerHTML = '<div class="lb-empty">Aucune prédiction pour l\'instant.<br><span style="font-size:12px;color:var(--text3)">Sois le premier à prédire un match pour apparaître dans ce classement !</span></div>'; return; }
     // Générer les avatars Gravatar pour chaque joueur
     const avatarMap = {};
-    if (typeof md5 === 'function') {
-      data.forEach(u => {
-       if (u.email) avatarMap[u.id] = 'https://www.gravatar.com/avatar/' + md5(u.email.trim().toLowerCase()) + '?s=36&d=404';
-      });
-    }
+    data.forEach(u => {
+      if (u.avatarHash) avatarMap[u.id] = 'https://www.gravatar.com/avatar/' + u.avatarHash + '?s=36&d=404';
+    });
 
     el.innerHTML = `
       <table class="lb-table">

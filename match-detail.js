@@ -357,7 +357,7 @@ async function loadPredAction(match, colors, isUpcoming = true) {
       return;
     }
     // Afficher le résumé de la prédiction
-    const icons    = { correct: '✅', wrong: '❌', perfect: '🏆' };
+    const icons    = { correct: '✅', wrong: '❌', perfect: '🏆', cancelled: '🚫' };
     const hasScore = existing.predictedScore1 !== null && existing.predictedScore1 !== undefined;
     const scoreStr = hasScore ? (existing.predictedScore1 ?? 0) + ' - ' + (existing.predictedScore2 ?? 0) : null;
     const isT1     = existing.predictedWinner === match.team1.name;
@@ -368,8 +368,12 @@ async function loadPredAction(match, colors, isUpcoming = true) {
     let resultHtml = '';
     if (existing.result) {
       const icon  = icons[existing.result] || '⏳';
-      const label = existing.result === 'perfect' ? 'Score exact !' : existing.result === 'correct' ? 'Bon résultat !' : 'Mauvais résultat';
-      resultHtml  = '<div class="md-pred-result ' + existing.result + '">' + icon + ' ' + label + ' · <strong>' + existing.points + ' pts</strong></div>';
+      if (existing.result === 'cancelled') {
+        resultHtml = '<div class="md-pred-result cancelled">' + icon + ' Match annulé · pronostic non compté</div>';
+      } else {
+        const label = existing.result === 'perfect' ? 'Score exact !' : existing.result === 'correct' ? 'Bon résultat !' : 'Mauvais résultat';
+        resultHtml  = '<div class="md-pred-result ' + existing.result + '">' + icon + ' ' + label + ' · <strong>' + existing.points + ' pts</strong></div>';
+      }
     }
 
     // Modification de prédiction avant le début du match — réservé aux membres Premium
