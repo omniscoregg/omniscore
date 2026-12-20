@@ -1,17 +1,68 @@
 // ============================================================
 //  leagues.js — Ligues privées entre amis
+//  v2 (D0 sécurité) :
+//  - members est un objet indexé par uid : { uid: { username, points, correct, predictions, pct } }
+//    => chaque joueur ne modifie que sa propre entrée (vérifié par les règles Firestore)
+//  - Gratuit : 1 ligue à la fois (l'identifiant de la ligue = uid du créateur)
+//  - 50 membres maximum
+//  - Tous les textes affichés sont échappés (anti-XSS)
 // ============================================================
+
+const LEAGUE_MAX_MEMBERS = 50;
+
+// Échappe un texte avant de l'insérer dans du HTML
+function escLg(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+}
+
+// Liste des membres sous forme de tableau [{ uid, username, ... }]
+function leagueMembersList(league) {
+  const m = league?.members;
+  if (Array.isArray(m)) return m;                       // ancien format (tableau)
+  if (m && typeof m === 'object') {
+    return Object.entries(m).map(([uid, d]) => ({ uid, ...(d || {}) }));
+  }
+  return [];
+}
+
+function isLeagueMember(league, uid) {
+  return leagueMembersList(league).some(m => m.uid === uid);
+}
+
+// Entrée d'un membre : exactement les 5 champs autorisés par les règles
+function memberEntry(username, stats) {
+  return {
+    username:    String(username || 'Anonyme').slice(0, 40),
+    points:      Number(stats?.points)      || 0,
+    correct:     Number(stats?.correct)     || 0,
+    predictions: Number(stats?.predictions) || 0,
+    pct:         Number(stats?.pct)         || 0,
+  };
+}
 
 // ----------------------------------------------------------
 //  Fonctions Firebase pour les ligues
 // ----------------------------------------------------------
-async function createLeague(uid, username, leagueName, tournament) {
-  const code    = generateCode();
+async function generateUniqueCode() {
+  for (let i = 0; i < 5; i++) {
+    const code = generateCode();
+    const snap = await firebase.firestore().collection('leagues')
+      .where('code', '==', code).limit(1).get();
+    if (snap.empty) return code;
+  }
+  throw new Error('Impossible de générer un code, réessayez.');
+}
+
+async function createLeague(uid, username, leagueName, tournament, isPremium) {
+  const db   = firebase.firestore();
+  const code = await generateUniqueCode();
   const leagueData = {
-    name:      leagueName,
+    name:      String(leagueName).slice(0, 30),
     code,
     creatorId: uid,
-    members:   [{ uid, username, points: 0, correct: 0, predictions: 0, pct: 0 }],
+    members:   { [uid]: memberEntry(username, {}) },
     createdAt: new Date().toISOString(),
   };
   if (tournament) {
@@ -22,14 +73,20 @@ async function createLeague(uid, username, leagueName, tournament) {
     leagueData.tournamentTeams = tournament.teams || [];
     leagueData.tournamentBeginAt = tournament.beginAt || null;
   }
-  const leagueRef = await firebase.firestore().collection('leagues').add(leagueData);
+
+  // Gratuit : l'identifiant de la ligue est l'uid du créateur => une seule ligue à la fois.
+  // Premium : identifiant automatique => ligues illimitées.
+  const leagueRef = isPremium
+    ? db.collection('leagues').doc()
+    : db.collection('leagues').doc(uid);
+  await leagueRef.set(leagueData);
 
   // Lier la ligue à l'utilisateur
-  await firebase.firestore().collection('users').doc(uid).update({
+  await db.collection('users').doc(uid).update({
     leagues: firebase.firestore.FieldValue.arrayUnion(leagueRef.id)
   });
 
-  return { id: leagueRef.id, code, name: leagueName };
+  return { id: leagueRef.id, code, name: leagueData.name };
 }
 
 // ----------------------------------------------------------
@@ -101,15 +158,21 @@ async function joinLeague(uid, username, code) {
   const leagueDoc = snap.docs[0];
   const league    = leagueDoc.data();
 
-  // Vérifier si déjà membre
-  if (league.members.some(m => m.uid === uid)) {
+  if (Array.isArray(league.members)) {
+    throw new Error('Cette ligue utilise un ancien format. Demandez à son créateur d\'en créer une nouvelle.');
+  }
+  if (isLeagueMember(league, uid)) {
     throw new Error('Vous êtes déjà membre de cette ligue !');
+  }
+  if (leagueMembersList(league).length >= LEAGUE_MAX_MEMBERS) {
+    throw new Error('Cette ligue est complète (' + LEAGUE_MAX_MEMBERS + ' membres maximum).');
   }
 
   const stats = await computeMemberStats(uid, league);
 
+  // N'écrit que sa propre entrée : members.<uid>
   await leagueDoc.ref.update({
-    members: firebase.firestore.FieldValue.arrayUnion({ uid, username, ...stats })
+    ['members.' + uid]: memberEntry(username, stats)
   });
 
   await firebase.firestore().collection('users').doc(uid).update({
@@ -140,31 +203,40 @@ async function getUserLeagues(uid) {
   return leagues;
 }
 
-async function refreshLeagueMember(uid, leagueId) {
-  const leagueRef  = firebase.firestore().collection('leagues').doc(leagueId);
-  const leagueSnap = await leagueRef.get();
-  if (!leagueSnap.exists) return;
+// Met à jour uniquement sa propre entrée, et seulement si ses stats ont changé.
+// Renvoie la nouvelle entrée (ou null si rien n'a été écrit).
+// Accepte un objet ligue ({ id, ...données }) ou seulement son identifiant.
+async function refreshLeagueMember(uid, league) {
+  if (typeof league === 'string') {
+    const snap = await firebase.firestore().collection('leagues').doc(league).get();
+    if (!snap.exists) return null;
+    league = { id: snap.id, ...snap.data() };
+  }
+  if (!league || Array.isArray(league.members)) return null;   // ancien format : ignoré
+  const current = league.members?.[uid];
+  if (!current) return null;
 
-  const league = leagueSnap.data();
-  const stats  = await computeMemberStats(uid, league);
+  const stats = await computeMemberStats(uid, league);
+  const entry = memberEntry(current.username, stats);
+  const unchanged = ['points', 'correct', 'predictions', 'pct']
+    .every(k => entry[k] === (Number(current[k]) || 0));
+  if (unchanged) return null;
 
-  const members = league.members.map(m => {
-    if (m.uid !== uid) return m;
-    return { ...m, ...stats };
+  await firebase.firestore().collection('leagues').doc(league.id).update({
+    ['members.' + uid]: entry
   });
-  await leagueRef.update({ members });
+  return entry;
 }
 
 async function leaveLeague(uid, leagueId) {
-  const leagueRef  = firebase.firestore().collection('leagues').doc(leagueId);
-  const leagueSnap = await leagueRef.get();
-  if (!leagueSnap.exists) return;
-
-  const members = leagueSnap.data().members.filter(m => m.uid !== uid);
-  if (members.length === 0) {
-    await leagueRef.delete();
-  } else {
-    await leagueRef.update({ members });
+  const leagueRef = firebase.firestore().collection('leagues').doc(leagueId);
+  try {
+    await leagueRef.update({
+      ['members.' + uid]: firebase.firestore.FieldValue.delete()
+    });
+  } catch (e) {
+    // Ligue supprimée entre-temps : on retire quand même la ligue de sa liste
+    console.warn('[Leagues] Retrait impossible :', e.message);
   }
 
   await firebase.firestore().collection('users').doc(uid).update({
@@ -214,8 +286,8 @@ async function loadLeaguesContent(user) {
   if (!el) return;
 
   try {
-    // Rafraîchir les stats du membre dans toutes ses ligues
-    const leagues = await getUserLeagues(user.uid);
+    // Ligues encore existantes dont on est toujours membre
+    const leagues = (await getUserLeagues(user.uid)).filter(l => isLeagueMember(l, user.uid));
 
     if (leagues.length === 0) {
       el.innerHTML = `
@@ -227,17 +299,19 @@ async function loadLeaguesContent(user) {
       return;
     }
 
-    // Rafraîchir les stats
-    await Promise.all(leagues.map(l => refreshLeagueMember(user.uid, l.id)));
-    const freshLeagues = await getUserLeagues(user.uid);
+    // Rafraîchir ses propres stats (sans relire les ligues ensuite)
+    await Promise.allSettled(leagues.map(async l => {
+      const entry = await refreshLeagueMember(user.uid, l);
+      if (entry && l.members && !Array.isArray(l.members)) l.members[user.uid] = entry;
+    }));
 
     // Pour les ligues liées à un tournoi, vérifier si le tournoi a démarré
     const startedMap = {};
-    await Promise.all(freshLeagues.filter(l => l.tournamentId).map(async l => {
+    await Promise.all(leagues.filter(l => l.tournamentId).map(async l => {
       startedMap[l.id] = await hasTournamentStarted(l.tournamentGame, l.tournamentName);
     }));
 
-    el.innerHTML = freshLeagues.map(l => renderLeagueCard(l, user.uid, startedMap[l.id])).join('');
+    el.innerHTML = leagues.map(l => renderLeagueCard(l, user.uid, startedMap[l.id])).join('');
 
   } catch(e) {
     console.error('[Leagues]', e);
@@ -248,11 +322,14 @@ async function loadLeaguesContent(user) {
 function renderLeagueCard(league, currentUid, tournStarted) {
   const isCreator = league.creatorId === currentUid;
   const isLinked  = !!league.tournamentId;
+  const id        = escLg(league.id);
+  const code      = escLg(league.code);
 
   // Trier les membres : d'abord par points, puis par %
-  const sorted = [...(league.members || [])].sort((a, b) => {
-    if (b.points !== a.points) return b.points - a.points;
-    return b.pct - a.pct;
+  const sorted = leagueMembersList(league).sort((a, b) => {
+    const pa = Number(a.points) || 0, pb = Number(b.points) || 0;
+    if (pb !== pa) return pb - pa;
+    return (Number(b.pct) || 0) - (Number(a.pct) || 0);
   });
 
   const rows = sorted.map((m, i) => {
@@ -260,38 +337,38 @@ function renderLeagueCard(league, currentUid, tournStarted) {
     const rankStr = '#' + (i + 1);
     return `<tr class="${isMe ? 'lb-me' : ''}">
       <td class="lb-rank">${rankStr}</td>
-      <td class="lb-name">${m.username || '—'} ${isMe ? '<span style="color:var(--text3);font-size:10px">(vous)</span>' : ''}</td>
-      <td class="lb-pts">${m.points}</td>
-      <td class="lb-streak">${m.pct}%</td>
-      <td class="lb-pred">${m.predictions || 0}</td>
+      <td class="lb-name">${escLg(m.username || '—')} ${isMe ? '<span style="color:var(--text3);font-size:10px">(vous)</span>' : ''}</td>
+      <td class="lb-pts">${Number(m.points) || 0}</td>
+      <td class="lb-streak">${Number(m.pct) || 0}%</td>
+      <td class="lb-pred">${Number(m.predictions) || 0}</td>
     </tr>`;
   }).join('');
 
   const tournBadge = isLinked
-    ? `<div class="league-tourn-badge">${league.tournamentDisplayName || league.tournamentName}${tournStarted ? ' · Prédictions classiques activées' : ' · Pick\'em en cours'}</div>`
+    ? `<div class="league-tourn-badge">${escLg(league.tournamentDisplayName || league.tournamentName)}${tournStarted ? ' · Prédictions classiques activées' : ' · Pick\'em en cours'}</div>`
     : '';
 
   const tournAction = isLinked
     ? (tournStarted
         ? ''
-        : `<button class="league-leave-btn" onclick="showLeaguePickemModal('${league.id}')">Mon pick'em</button>`)
-    : (isCreator ? `<button class="league-leave-btn" onclick="showLinkTournamentModal('${league.id}')">Lier à un tournoi</button>` : '');
+        : `<button class="league-leave-btn" onclick="showLeaguePickemModal('${id}')">Mon pick'em</button>`)
+    : (isCreator ? `<button class="league-leave-btn" onclick="showLinkTournamentModal('${id}')">Lier à un tournoi</button>` : '');
 
   return `
     <div class="league-card">
       <div class="league-card-header">
         <div>
-          <div class="league-name">${league.name}</div>
+          <div class="league-name">${escLg(league.name)}</div>
           <div class="league-meta">${sorted.length} membre${sorted.length > 1 ? 's' : ''} · ${isCreator ? 'Créateur' : 'Membre'}</div>
         </div>
         <div class="league-card-actions">
-          <div class="league-code" onclick="copyCode('${league.code}')" title="Cliquez pour copier">
-            ${league.code}
+          <div class="league-code" onclick="copyCode('${code}')" title="Cliquez pour copier">
+            ${code}
           </div>
           ${tournAction}
-          ${isCreator 
-            ? `<button class="league-leave-btn delete" onclick="handleDeleteLeague('${league.id}')">Supprimer</button>`
-            : `<button class="league-leave-btn" onclick="handleLeaveLeague('${league.id}')">Quitter</button>`
+          ${isCreator
+            ? `<button class="league-leave-btn delete" onclick="handleDeleteLeague('${id}')">Supprimer</button>`
+            : `<button class="league-leave-btn" onclick="handleLeaveLeague('${id}')">Quitter</button>`
           }
         </div>
       </div>
@@ -310,7 +387,7 @@ function showCreateLeague() {
   if (!user) return;
 
   const games = Object.entries(EsportAPI.GAME_CONFIG).filter(([, c]) => c.source === 'pandascore');
-  const gameOptions = games.map(([key, cfg]) => `<option value="${key}">${cfg.label}</option>`).join('');
+  const gameOptions = games.map(([key, cfg]) => `<option value="${escLg(key)}">${escLg(cfg.label)}</option>`).join('');
 
   const modal = document.createElement('div');
   modal.id        = 'league-form-modal';
@@ -374,7 +451,7 @@ async function loadLeagueTournOptions(gameKey, selectId) {
     return;
   }
   select.innerHTML = '<option value="">Choisir un tournoi</option>'
-    + tournaments.map(t => `<option value="${t.id}" data-game="${gameKey}">${t.league?.name ? t.league.name + ' — ' : ''}${t.name}</option>`).join('');
+    + tournaments.map(t => `<option value="${escLg(t.id)}" data-game="${escLg(gameKey)}">${t.league?.name ? escLg(t.league.name) + ' — ' : ''}${escLg(t.name)}</option>`).join('');
 }
 
 function getSelectedLeagueTournament(selectId) {
@@ -401,25 +478,22 @@ async function handleCreateLeague() {
   const user = window.FirebaseService?.getCurrentUser();
   if (!user) return;
 
-  const name = document.getElementById('league-name-input')?.value?.trim();
-  if (!name) {
+  const showErr = (msg) => {
     const err = document.getElementById('league-form-error');
-    if (err) { err.textContent = 'Veuillez entrer un nom.'; err.style.display = 'block'; }
-    return;
-  }
+    if (err) { err.textContent = msg; err.style.display = 'block'; }
+  };
 
-  const profile = await window.FirebaseService.getUserProfile(user.uid);
+  const name = document.getElementById('league-name-input')?.value?.trim();
+  if (!name) { showErr('Veuillez entrer un nom.'); return; }
 
-  // Vérifier la limite (1 ligue gratuite, illimité en Premium)
-  if (!profile?.premium) {
-    const leagues   = await getUserLeagues(user.uid);
-    const myLeagues = leagues.filter(l => l.creatorId === user.uid);
-    if (myLeagues.length >= 1) {
-      const err = document.getElementById('league-form-error');
-      if (err) {
-        err.textContent = 'Limite atteinte : 1 ligue gratuite. Passez Premium pour en créer plus !';
-        err.style.display = 'block';
-      }
+  const profile   = await window.FirebaseService.getUserProfile(user.uid);
+  const isPremium = !!profile?.premium;
+
+  // Limite gratuite : 1 ligue à la fois (sa ligue a pour identifiant son uid)
+  if (!isPremium) {
+    const existing = await firebase.firestore().collection('leagues').doc(user.uid).get();
+    if (existing.exists) {
+      showErr('Limite atteinte : 1 ligue à la fois en gratuit. Supprimez votre ligue actuelle ou passez Premium pour en créer plus !');
       return;
     }
   }
@@ -429,13 +503,10 @@ async function handleCreateLeague() {
     let tournament = null;
     if (tournToggle?.checked) {
       tournament = getSelectedLeagueTournament('league-tourn-select');
-      if (!tournament) {
-        const err = document.getElementById('league-form-error');
-        if (err) { err.textContent = 'Veuillez choisir un tournoi, ou décocher l\'option.'; err.style.display = 'block'; }
-        return;
-      }
+      if (!tournament) { showErr('Veuillez choisir un tournoi, ou décocher l\'option.'); return; }
     }
-    const { code } = await createLeague(user.uid, profile?.username || 'Anonyme', name, tournament);
+    const { code } = await createLeague(user.uid, profile?.username || 'Anonyme', name, tournament, isPremium);
+    const safeCode = escLg(code);
     document.getElementById('league-form-modal')?.remove();
 
     // Afficher le code
@@ -450,10 +521,10 @@ async function handleCreateLeague() {
         </div>
         <div class="league-code-display">
           <div class="league-code-label">Code d'invitation :</div>
-          <div class="league-code-big" onclick="copyCode('${code}')">${code}</div>
+          <div class="league-code-big" onclick="copyCode('${safeCode}')">${safeCode}</div>
           <div class="league-code-hint">Cliquez pour copier · Partagez ce code à vos amis !</div>
         </div>
-        <button class="form-submit" onclick="copyCode('${code}');document.getElementById('league-code-modal').remove();showLeaguesPage()">
+        <button class="form-submit" onclick="copyCode('${safeCode}');document.getElementById('league-code-modal').remove();showLeaguesPage()">
           Copier le code et continuer
         </button>
       </div>
@@ -462,8 +533,8 @@ async function handleCreateLeague() {
     modal.addEventListener('click', e => { if (e.target === modal) { modal.remove(); showLeaguesPage(); } });
 
   } catch(e) {
-    const err = document.getElementById('league-form-error');
-    if (err) { err.textContent = e.message; err.style.display = 'block'; }
+    console.error('[Leagues] Erreur création:', e);
+    showErr('Impossible de créer la ligue. Réessayez.');
   }
 }
 
@@ -499,7 +570,7 @@ async function handleJoinLeague() {
 
   try {
     const profile = await window.FirebaseService.getUserProfile(user.uid);
-    const league  = await joinLeague(user.uid, profile?.username || 'Anonyme', code);
+    await joinLeague(user.uid, profile?.username || 'Anonyme', code);
     document.getElementById('league-join-modal')?.remove();
     showLeaguesPage();
   } catch(e) {
@@ -513,7 +584,7 @@ async function handleDeleteLeague(leagueId) {
   if (!user) return;
   if (!confirm('Supprimer définitivement cette ligue ? Tous les membres seront exclus.')) return;
   try {
-    // On ne touche plus au document "users" des autres membres (les règles
+    // On ne touche pas au document "users" des autres membres (les règles
     // Firestore l'interdisent) : getUserLeagues ignore déjà les ligues supprimées.
     // Le créateur retire seulement la ligue de sa propre liste.
     await firebase.firestore().collection('users').doc(user.uid).update({
@@ -542,7 +613,8 @@ async function handleLeaveLeague(leagueId) {
 function showLinkTournamentModal(leagueId) {
   document.getElementById('league-link-tourn-modal')?.remove();
   const games = Object.entries(EsportAPI.GAME_CONFIG).filter(([, c]) => c.source === 'pandascore');
-  const gameOptions = games.map(([key, cfg]) => `<option value="${key}">${cfg.label}</option>`).join('');
+  const gameOptions = games.map(([key, cfg]) => `<option value="${escLg(key)}">${escLg(cfg.label)}</option>`).join('');
+  const id = escLg(leagueId);
 
   const modal = document.createElement('div');
   modal.id        = 'league-link-tourn-modal';
@@ -565,7 +637,7 @@ function showLinkTournamentModal(leagueId) {
         <select id="link-tourn-select" class="form-input"><option value="">Choisir un jeu d'abord</option></select>
       </div>
       <div id="link-tourn-error" class="form-error" style="display:none"></div>
-      <button class="form-submit" onclick="handleLinkTournament('${leagueId}')">Lier ce tournoi</button>
+      <button class="form-submit" onclick="handleLinkTournament('${id}')">Lier ce tournoi</button>
     </div>
   `;
   document.body.appendChild(modal);
@@ -601,6 +673,7 @@ async function showLeaguePickemModal(leagueId) {
   const cfg     = EsportAPI.GAME_CONFIG[league.tournamentGame];
   const colors  = window.GENRE_COLORS?.[cfg?.genre] || {};
   const accent  = colors.accent || '#a78bfa';
+  const tournId = escLg(league.tournamentId);
 
   const modal = document.createElement('div');
   modal.id        = 'league-pickem-modal';
@@ -608,10 +681,10 @@ async function showLeaguePickemModal(leagueId) {
   modal.innerHTML = `
     <div class="modal-box wide">
       <div class="modal-header">
-        <div class="modal-title">${league.tournamentDisplayName || league.tournamentName}</div>
+        <div class="modal-title">${escLg(league.tournamentDisplayName || league.tournamentName)}</div>
         <button class="modal-close" onclick="document.getElementById('league-pickem-modal').remove()">✕</button>
       </div>
-      <div id="tourn-body-${league.tournamentId}"><div class="lb-loading">Chargement...</div></div>
+      <div id="tourn-body-${tournId}"><div class="lb-loading">Chargement...</div></div>
     </div>
   `;
   document.body.appendChild(modal);
